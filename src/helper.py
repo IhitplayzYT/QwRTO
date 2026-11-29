@@ -27,6 +27,7 @@ class CLI:
     dim: int = 384
     dir: Optional[str] = None
     query: Optional[str] = None
+    username: Optional[str] = None
     collection_name: str = "QwRTO_384"
     chatbot_conf: Any = None
     prompt_optim_conf: Any = None
@@ -36,11 +37,12 @@ class CLI:
         parser = ArgumentParser(description="Configure a QwRTO query.")
         parser.add_argument("-d", "--dir", "--directory",dest="dir",metavar="PATH",help="Directory containing documents to index.")
         parser.add_argument("-q", "--query",help="Query to run against the collection.")
+        parser.add_argument("--username", required=True, metavar="NAME", help="Identity to associate with indexed data and use to scope retrieval.")
         parser.add_argument("--dim",type=int,default=self.dim,metavar="N",help=f"Embedding vector dimension (default: {self.dim}).")
         parser.add_argument("-c", "--collection-name", "--collection",dest="collection_name",default=self.collection_name,metavar="NAME",help=f"Vector collection name (default: {self.collection_name}).")
         parser.add_argument("--chatbot-conf", "--chatbot-config", dest="chatbot_conf_path", metavar="JSON", help="Path to a JSON ChatbotConf configuration.")
         parser.add_argument("--prompt-optim-conf", "--prompt-optim-config", dest="prompt_optim_conf_path", metavar="JSON", help="Path to a JSON PromptOptimConf configuration.")
-        parser.add_argument("--new","--new-sess","-n",default=False,help="If provided dumps all the points in the collection before upserting",type=bool,dest="new_sess")
+        parser.add_argument("--new","--new-sess","-n",action="store_true",help="Delete the selected dense and hybrid collections before indexing",dest="new_sess")
         args = parser.parse_args(argv)
         if args.dim <= 0: parser.error("--dim must be a positive integer")
 
@@ -53,5 +55,7 @@ class CLI:
         self.dim = args.dim
         self.dir = args.dir
         self.query = args.query
+        self.username = args.username.strip()
+        if not self.username: parser.error("--username must not be empty")
         self.collection_name = args.collection_name
         return self
