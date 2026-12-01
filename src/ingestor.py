@@ -154,14 +154,14 @@ def load_pdf(path: str,*,ocr: bool = True,ocr_language: str = "eng",ocr_dpi: int
     return documents
 
 
-def load_file(path: str,ext: str | None = None) -> list[Document]:
+def load_file(path: str,ext: str | None = None,*,include_image_data: bool = False) -> list[Document]:
     suffix = (ext or Path(path).suffix.lstrip(".")).lower()
-    if suffix == "pdf": return load_pdf(path)
+    if suffix == "pdf": return load_pdf(path, include_image_data=include_image_data)
     elif suffix == "docx": return load_docx(path)
     elif suffix in TEXT_EXTENSIONS: return load_text(path)
     raise ValueError(f"Unsupported file extension: {suffix or '(none)'}")
 
-def load_root(path: str,exclude: dict[str, str] | None = None,recursive: bool = True) -> dict[str, list[Document]]:
+def load_root(path: str,exclude: dict[str, str] | None = None,recursive: bool = True,*,include_image_data: bool = False) -> dict[str, list[Document]]:
     root = Path(path)
     if not root.is_dir(): raise NotADirectoryError(os.fspath(root))
     patterns = tuple((exclude or {}).keys())
@@ -174,5 +174,5 @@ def load_root(path: str,exclude: dict[str, str] | None = None,recursive: bool = 
         extension = file_path.suffix.lstrip(".").lower()
         if extension not in SUPPORTED_EXTENSIONS: continue
         source = os.fspath(file_path)
-        loaded[source] = load_file(source, extension)
+        loaded[source] = load_file(source, extension, include_image_data=include_image_data)
     return loaded

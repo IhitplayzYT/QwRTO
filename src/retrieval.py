@@ -12,39 +12,72 @@ def src_label(payload: dict[str, Any]) -> str:
     if isinstance(src, (list, tuple)): return ", ".join(str(x) for x in src) or "unknown src"
     return str(src)
 
-def multi_level_retrieve(client: QdrantClient,collection_name: str,query_vector: Sequence[float],levels: Iterable[int],*,per_level: int = 2,rrf_k: int = 60) -> list[Any]:
-    if per_level < 1: raise ValueError("per_level retrieval count must be at least 1")
-    if rrf_k < 0: raise ValueError("rrf_k must be positive and greater then 0")
-    id_map  = {}
-    rrf= {}
-    for level in sorted(set(levels), reverse=True):
+def multi_level_retrieve(client: QdrantClient,collection_name: str,query_vector: Sequence[float],levels: Iterable[int],*,identity: str,per_lvl: int = 2,rrf_k: int = 60,colbert_query: Sequence[Sequence[float]] | None = None,colbert_collection: str | None = None,colbert_vector_name: str = "colbert",multimodal_query: Sequence[float] | None = None,multimodal_collection: str | None = None,multimodal_vector_name: str = "multimodal") -> list[Any]:
+    identity = identity.strip()
+    if not identity: raise ValueError("identity cannot be empty")
+    if per_lvl < 1: raise ValueError("per_lvl retrieval count mas to be atleast 1")
+    if rrf_k < 0: raise ValueError("rrf_k must be non negative")
+    id_map: dict[str, Any] = {}
+    rrf: dict[str, float] = {}
+    def add_results(points: Iterable[Any]) -> None:
+        seen: set[str] = set()
+        rank = 0
+        for point in points:
+            payload = point.payload or {}
+            point_id = str(payload.get("node_id") or point.id)
+            if point_id in seen: continue
+            seen.add(point_id)
+            rank += 1
+            id_map.setdefault(point_id, point)
+            rrf[point_id] = rrf.get(point_id, 0.0) + 1.0 / (rrf_k + rank)
+    ordered = sorted(set(levels), reverse=True)
+    limit = per_lvl * max(1, len(ordered))
+    for level in ordered:
         response = client.query_points(
             collection_name=collection_name,
             query=list(query_vector),
             query_filter=Filter(
-                must=[FieldCondition(key="level", match=MatchValue(value=level))]
+                must=[FieldCondition(key="level", match=MatchValue(value=level)),FieldCondition(key="identity", match=MatchValue(value=identity))]
             ),
-            limit=per_level,
+            limit=per_lvl,
             with_payload=True,
             with_vectors=False,
         )
 
-        seen = set()
-        rank = 0
-        for point in response.points:
-            payload = point.payload or {}
-            id = str(payload.get("node_id") or point.id)
-            if id in seen: continue
-            seen.add(id)
-            rank += 1
-            id_map.setdefault(id, point)
-            rrf[id] = rrf.get(id, 0.0) + 1.0 / (rrf_k + rank)
+        add_results(response.points)
+    if colbert_query is not None:
+        response = client.query_points(
+            collection_name=colbert_collection or collection_name,
+            query=[list(vector) for vector in colbert_query],
+            using=colbert_vector_name,
+            query_filter=Filter(
+                must=[FieldCondition(key="identity", match=MatchValue(value=identity))]
+            ),
+            limit=limit,
+            with_payload=True,
+            with_vectors=False,
+        )
+        add_results(response.points)
 
-    ranked = sorted(rrf, key=lambda id: rrf[id], reverse=True)
+    if multimodal_query is not None:
+        response = client.query_points(
+            collection_name=multimodal_collection or collection_name,
+            query=list(multimodal_query),
+            using=multimodal_vector_name,
+            query_filter=Filter(
+                must=[FieldCondition(key="identity", match=MatchValue(value=identity))]
+            ),
+            limit=limit,
+            with_payload=True,
+            with_vectors=False,
+        )
+        add_results(response.points)
+
+    ranked = sorted(rrf, key=lambda point_id: (-rrf[point_id], point_id))
     ret = []
-    for id in ranked:
-        point = id_map[id]
-        score = rrf[id]
+    for point_id in ranked:
+        point = id_map[point_id]
+        score = rrf[point_id]
         if hasattr(point, "model_copy"): point = point.model_copy(update={"score": score})
         elif hasattr(point, "copy"): point = point.copy(update={"score": score})
         else: point.score = score
