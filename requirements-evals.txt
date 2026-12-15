@@ -1,0 +1,5 @@
+# Optional LLM-as-a-judge evaluators. Install only the framework(s) you use.
+ragas
+deepeval
+# Garak is intentionally separate: its current supported Python range may not
+# match the application's interpreter. Install and run it in its own env.
