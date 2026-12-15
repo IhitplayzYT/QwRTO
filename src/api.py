@@ -73,7 +73,7 @@ class QwRTO:
             self.client.create_collection(
                 collection_name=self.collection_name,
                 optimizers_config=models.OptimizersConfigDiff(prevent_unoptimized=True,max_optimization_threads=4,default_segment_number=0,flush_interval_sec=5),
-                vectors_config=models.VectorParams(size=self.vector_dim, distance=models.Distance.COSIN),
+                vectors_config=models.VectorParams(size=self.vector_dim, distance=models.Distance.COSINE),
                 hnsw_config=models.HnswConfigDiff(m=32, ef_construct=256, full_scan_threshold=1000),
             )
         if not self.client.collection_exists(self.hybrid_collection):

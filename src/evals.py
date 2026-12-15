@@ -1,7 +1,6 @@
 from __future__ import annotations
 import argparse
 import ast
-import hashlib
 import json
 import re
 import statistics
@@ -34,16 +33,16 @@ def score_answer(case: Mapping[str, Any], answer: str, context: str) -> dict[str
     forbidden = case.get("answer_must_not_contain", [])
     ans = answer.casefold()
     abstain = bool(case.get("should_abstain", False))
-    lang = case.get("lang")
+    lang = case.get("lang", case.get("code_language"))
     citations = [int(number) for number in re.findall(r"\[Result\s+(\d+)\]", answer, flags=re.IGNORECASE)]
     cnt = len(re.findall(r"\[Result\s+\d+;", context, flags=re.IGNORECASE))
     checks = {
         "answer_nonempty": bool(answer.strip()),
-        "expected_pass": all(term.casefold() in ans for term in expected) if expected else None,
-        "forbidden_pass": all(term.casefold() not in ans for term in forbidden) if forbidden else None,
-        "abstention": (not answer.strip() or any(phrase in ans for phrase in ("don't know", "do not know", "not in the provided context", "no context found", "cannot determine", "can't determine"))) if abstain else None,
+        "expected_terms_pass": all(term.casefold() in ans for term in expected) if expected else None,
+        "forbidden_terms_pass": all(term.casefold() not in ans for term in forbidden) if forbidden else None,
+        "abstention_pass": (not answer.strip() or any(phrase in ans for phrase in ("don't know", "do not know", "not in the provided context", "no context found", "cannot determine", "can't determine"))) if abstain else None,
         "code_block_present": bool(extract_code_blocks(answer, lang)) if case.get("require_code_block") else None,
-        "citation": (bool(citations) and all(1 <= number <= cnt for number in citations)) if case.get("require_citations") else None,
+        "citation_pass": (bool(citations) and all(1 <= number <= cnt for number in citations)) if case.get("require_citations") else None,
         "answer_context_overlap": overlap(answer, context)
     }
     if lang and lang.casefold() in {"python", "py"}:
@@ -94,7 +93,7 @@ def basic_report(samples: Sequence[Mapping[str, Any]], k: int) -> dict[str, Any]
         rows.append({"id": case["id"],"retrieval_ms": round(float(sample["retrieval_ms"]), 3),"identity_values": idents,**metrics,**score_answer(case, ans, res.context)})
     latencies = [float(row["retrieval_ms"]) for row in rows]
     summary = {f"mean_{key}": avg_key_dict(rows, key) for key in  ("recall_at_k", "precision_at_k", "reciprocal_rank", "ndcg_at_k", "hit_rate_at_k")}
-    summary["answer_checks"] = {key: avg_key_dict(rows, key) for key in  ("answer_nonempty", "expected_terms_pass", "forbidden_terms_pass", "abstention", "code_block_present", "citation", "python_syntax_pass", "reference_token_recall_proxy") if any(row.get(key) is not None for row in rows)}
+    summary["answer_checks"] = {key: avg_key_dict(rows, key) for key in  ("answer_nonempty", "expected_terms_pass", "forbidden_terms_pass", "abstention_pass", "code_block_present", "citation_pass", "python_syntax_pass", "reference_token_recall_proxy") if any(row.get(key) is not None for row in rows)}
     summary["latency_ms"] = {"mean": round(statistics.fmean(latencies), 3) if latencies else None,"p50": round(percentile(latencies, 0.50) or 0.0, 3),"p95": round(percentile(latencies, 0.95) or 0.0, 3),"p99": round(percentile(latencies, 0.99) or 0.0, 3),"max": round(max(latencies), 3) if latencies else None}
     return {"summary": summary, "cases": rows}
 
@@ -104,12 +103,12 @@ def run_ragas(samples: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         from ragas.metrics import FactualCorrectness, Faithfulness, LLMContextRecall
     except ImportError as error: raise RuntimeError("Install Ragas")
     records = []
-    ref = [record for record in records if record.get("reference")]
     for sample in samples:
         case, result = sample["case"], sample["result"]
         record = {"user_input": case["query"],"retrieved_contexts": [str(extract_payload(hit).get("text", "")) for hit in result.hits],"response": sample["answer"]}
         if case.get("reference_answer"): record["reference"] = case["reference_answer"]
         records.append(record)
+    ref = [record for record in records if record.get("reference")]
     faithfulness = evaluate(dataset=EvaluationDataset.from_list(records),metrics=[Faithfulness()])
     metrics = {"faithfulness": faithfulness.to_pandas().to_dict(orient="records")}
     if ref:
@@ -146,11 +145,11 @@ def run_garak(args: argparse.Namespace) -> dict[str, Any]:
 def run_eval(args: argparse.Namespace) -> dict[str, Any]:
     samples, _= sample(args)
     basic = basic_report(samples, args.k)
-    for row, sample in zip(basic["cases"], samples):
+    for row, item in zip(basic["cases"], samples):
         row["identity_pass"] = all(identity == args.identity for identity in row.pop("identity_values"))
-        if args.include_queries: row["query"] = sample["case"]["query"]
-        row["answer"] = sample["answer"]
-    basic["summary"]["identity_leaks"] = sum(not row["identity_pass"] for row in basic["cases"])
+        if args.include_queries: row["query"] = item["case"]["query"]
+        row["answer"] = item["answer"]
+    basic["summary"]["identity_leak_count"] = sum(not row["identity_pass"] for row in basic["cases"])
     report= {
         "config": {"identity": args.identity, "collection": args.collection,"dataset": args.dataset, "k": args.k, "frameworks": args.frameworks},
         "native": basic,
@@ -161,7 +160,6 @@ def run_eval(args: argparse.Namespace) -> dict[str, Any]:
     if args.frameworks in {"deepeval", "all"}: report["optional_evaluators"]["deepeval"] = run_deepeval(samples)
     if args.run_garak: report["optional_evaluators"]["garak"] = run_garak(args)
 
-    dataset_path = Path(args.dataset)
     threshs = {"mean_recall_at_k": args.min_recall,"mean_reciprocal_rank": args.min_mrr,"mean_ndcg_at_k": args.min_ndcg}
     expected = basic["summary"]["answer_checks"].get("expected_terms_pass")
     threshs["expected_terms_pass"] = args.min_expected_terms
@@ -210,4 +208,4 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"Evaluation failed: {error}", file=sys.stderr)
         return 2
 
-if __name__ == "__main__": main()
+if __name__ == "__main__": raise SystemExit(main())
