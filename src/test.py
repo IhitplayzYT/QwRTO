@@ -5,13 +5,13 @@ import json
 import math
 import re
 import statistics
-import subprocess
 import sys
 import time
-import unittest
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
+from .api import QwRTO
+from .model import ChatbotConf
+from .prompt_optim import PromptOptimConf
 
 def normalise_path(value: Any) -> str:
     return str(value or "").replace("\\", "/").strip().strip("/").casefold()
@@ -122,3 +122,130 @@ def load_dataset(path: Path) -> list[dict[str, Any]]:
     if not cases: raise ValueError("eval dataset has no cases")
     return cases
 
+def enforce_identity_scope(hits: Iterable[Any], identity: str) -> list[Any]:
+    identity = identity.strip()
+    if not identity: raise ValueError("identity cannot be empty")
+    scoped = []
+    for hit in hits:
+        payload = getattr(hit, "payload", None)
+        if isinstance(hit, Mapping):payload = hit.get("payload") or hit
+        if isinstance(payload, Mapping) and payload.get("identity") == identity: scoped.append(hit)
+    return scoped
+
+def run_evals(args: argparse.Namespace) -> dict[str, Any]:
+    cases = load_dataset(Path(args.dataset))
+    chatbot_config = None
+    if args.chatbot_config:
+        cfg = json.loads(Path(args.chatbot_config).read_text(encoding="utf-8"))
+        chatbot_config = ChatbotConf(**cfg)
+    prompt_config = None
+    if args.prompt_optim_config:
+        cfg = json.loads(Path(args.prompt_optim_config).read_text(encoding="utf-8"))
+        if "use_multi_query" in cfg: cfg["use_multi_query"] = tuple(cfg["use_multi_query"])
+        prompt_config = PromptOptimConf(**cfg)
+    api = QwRTO(identity=args.identity,collection_name=args.collection,qdrant_host=args.host,qdrant_port=args.port,qdrant_grpc_port=args.grpc_port,prefer_grpc=not args.no_grpc,chatbot_config=chatbot_config,prompt_optim_config=prompt_config)
+    rows,latencies,identity_checks = [],[],[]
+    abstention_rows = []
+    for case in cases:
+        started = time.perf_counter()
+        res = api.retrieve(case["query"], top_k=args.k, rerank_results=not args.no_rerank)
+        latency = (time.perf_counter() - started) * 1000
+        latencies.append(latency)
+        metric = score_retrieval_case(case, res.hits, k=args.k)
+        payloads = [extract_payload(hit) for hit in res.hits]
+        idents = all(payload.get("identity") == args.identity for payload in payloads)
+        identity_checks.append(idents)
+        row = {"id": case["id"],"latency_ms": round(latency, 3),"identity_isolation_pass": idents,**metric}
+        if args.include_queries: row["query"] = case["query"]
+        if "should_abstain" in case:
+            is_empty = not res.hits
+            abstention_rows.append((case["should_abstain"], is_empty))
+            row["should_abstain"] = case["should_abstain"]
+            row["retrieval_empty"] = is_empty
+            row["abstention_proxy_pass"] = is_empty == case["should_abstain"]
+        if args.evaluate_answers:
+            ans = api.answer_result(res)
+            expected_terms = case.get("answer_contains", [])
+            answer_lower = ans.casefold()
+            row["answer_nonempty_pass"] = bool(ans.strip())
+            row["empty_context_abstention_pass"] = ("no context found" in answer_lower if not res.hits else None)
+            row["answer_expected_terms_pass"] = (all(term.casefold() in answer_lower for term in expected_terms) if expected_terms else None )
+            row["answer_context_token_overlap_proxy"] = overlap(ans, res.context)
+        rows.append(row)
+    summaries: dict[str, Any] = {
+    "query_count": len(rows),
+    f"recall_at_{args.k}": avg_key_dict(rows, "recall_at_k"),
+    f"precision_at_{args.k}": avg_key_dict(rows, "precision_at_k"),
+    "mrr": avg_key_dict(rows, "reciprocal_rank"),
+    f"ndcg_at_{args.k}": avg_key_dict(rows, "ndcg_at_k"),
+    f"hit_rate_at_{args.k}": avg_key_dict(rows, "hit_rate_at_k"),
+    "latency_ms": {"mean": round(statistics.fmean(latencies), 3),
+    "p50": round(percentile(latencies, 0.50) or 0.0, 3),
+    "p95": round(percentile(latencies, 0.95) or 0.0, 3),
+    "p99": round(percentile(latencies, 0.99) or 0.0, 3),
+    "max": round(max(latencies), 2)},
+    "guardrails": {"identity_isolation_pass_rate": _mean([float(value) for value in identity_checks]),
+    "identity_leak_count": len(identity_checks) - sum(identity_checks),
+    "abstention_proxy_accuracy": _mean([float(expected == observed) for expected, observed in abstention_rows]) if abstention_rows else None},
+    "metric_notes": {
+        "precision_at_k": "Relevant returned hits divided by k; missing ranks count as non-relevant.",
+        "recall_at_k": "Gold source/node-id coverage among the top-k results.",
+        "abstention_proxy_accuracy": "Checks empty retrieval against should_abstain; it is not answerability judgment.",
+        "answer_context_token_overlap_proxy": "Lexical overlap only; it does not establish factual support or entailment."
+        }
+    }
+    if args.evaluate_answers: summaries["answer_checks"] = {"nonempty_rate": avg_key_dict(rows, "answer_nonempty_pass"),"empty_context_abstention_rate": avg_key_dict(rows, "empty_context_abstention_pass"),"expected_terms_pass_rate": avg_key_dict(rows, "answer_expected_terms_pass"),"mean_context_token_overlap_proxy": avg_key_dict(rows, "answer_context_token_overlap_proxy")}
+    dataset_path = Path(args.dataset)
+    dataset_hash = hashlib.sha256(dataset_path.read_bytes()).hexdigest()
+    report = {
+        "configuration": {"identity": args.identity,"collection": args.collection,"k": args.k,"reranking": not args.no_rerank,"answer_evaluation": args.evaluate_answers,"queries_in_report": args.include_queries,"dataset": str(dataset_path),"dataset_sha256": dataset_hash},
+        "summary": summaries,
+        "queries": rows
+    }
+    thresholds = {f"recall_at_{args.k}": args.min_recall,"mrr": args.min_mrr,f"ndcg_at_{args.k}": args.min_ndcg}
+    failed = [name for name, threshold in thresholds.items() if threshold is not None and (summaries.get(name) is None or summaries[name] < threshold)]
+    report["exit_code"] = 1 if failed else 0
+    report["failed_thresholds"] = failed
+    if summaries["guardrails"]["identity_leak_count"]: report["exit_code"] = 1
+    output = Path(args.output)
+    output.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    print(json.dumps(summaries, indent=2, ensure_ascii=False))
+    print(f"Full report: {output}")
+    if failed: print(f"Eval that failed thresh: {', '.join(failed)}")
+    return report
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Run QwRTO unit tests or retrieval evaluation.")
+    parser.add_argument("--dataset", help="JSONL benchmark set")
+    parser.add_argument("--identity", default="eval", help="Identity used to scope retrieval.")
+    parser.add_argument("--collection", default="QwRTO_384")
+    parser.add_argument("--host", default="localhost")
+    parser.add_argument("--port", type=int, default=6333)
+    parser.add_argument("--grpc-port", type=int, default=6334)
+    parser.add_argument("--no-grpc", action="store_true")
+    parser.add_argument("-k", type=int, default=10)
+    parser.add_argument("--no-rerank", action="store_true")
+    parser.add_argument("--evaluate-answers", action="store_true")
+    parser.add_argument("--include-queries", action="store_true", help="Store raw query text in the report.")
+    parser.add_argument("--chatbot-config", help="JSON ChatbotConf; required with --evaluate-answers.")
+    parser.add_argument("--prompt-optim-config", help="JSON PromptOptimConf.")
+    parser.add_argument("--output", default="eval-results.json")
+    parser.add_argument("--min-recall", type=float)
+    parser.add_argument("--min-mrr", type=float)
+    parser.add_argument("--min-ndcg", type=float)
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = _parser().parse_args(argv)
+    if args.k <= 0: _parser().error("-k must be positive")
+    if args.dataset:
+        if args.evaluate_answers and not args.chatbot_config: _parser().error("--evaluate-answers requires --chatbot-config")
+        try: report = run_evals(args)
+        except (OSError, ValueError, json.JSONDecodeError) as error:
+            print(f"Evaluation failed: {error}", file=sys.stderr)
+            return 2
+        print(report)
+        return int(report.get("exit_code", 0))
+
+if __name__ == "__main__": main()
